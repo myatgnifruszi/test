@@ -33,7 +33,7 @@ extern "C" {
 
 static const bool   kEnableLog = false;   // true = write ZipImageViewer.log
 static const bool   kConfineCursor = true;  // hold the pointer on this monitor while zoomed
-static const UINT   kCounterMs = 100;     // counter hides after this idle time
+static const UINT   kCounterMs = 1200;    // counter hides after this idle time
 static const size_t kCacheMB = 512;       // memory for extracted pages
 static const int    kBackColor = COLOR_BTNFACE; // fills any space around an image
 
@@ -1091,6 +1091,44 @@ static void Draw(HDC dc, const Image& img, int x, int y, int w, int h)
                   DIB_RGB_COLORS, SRCCOPY);
 }
 
+typedef BOOL(WINAPI* AlphaBlendFn)(HDC, int, int, int, int, HDC, int, int, int, int,
+                                   BLENDFUNCTION);
+
+// Loaded at run time, so msimg32 is not needed on the linker command line.
+static AlphaBlendFn LoadAlphaBlend()
+{
+    AlphaBlendFn fn;
+    Bind(LoadLibraryExW(L"msimg32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32),
+         fn, "AlphaBlend");
+    return fn;
+}
+
+// Darkens an area with 50% transparent black.
+static void ShadeRect(HDC dc, const RECT& box)
+{
+    static AlphaBlendFn blend = LoadAlphaBlend();
+    bool done = false;
+
+    if (blend) {
+        HDC source = CreateCompatibleDC(dc);
+        BITMAPINFO bi = DibInfo(1, 1);
+        void* bits = nullptr;
+        HBITMAP pixel = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (source && pixel && bits) {
+            *static_cast<DWORD*>(bits) = 0;   // black
+            HGDIOBJ old = SelectObject(source, pixel);
+            BLENDFUNCTION mode = { AC_SRC_OVER, 0, 128, 0 };
+            done = blend(dc, box.left, box.top, box.right - box.left, box.bottom - box.top,
+                         source, 0, 0, 1, 1, mode) != FALSE;
+            SelectObject(source, old);
+        }
+        if (pixel) DeleteObject(pixel);
+        if (source) DeleteDC(source);
+    }
+    // Fallback keeps the text readable if blending is unavailable.
+    if (!done) FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
+}
+
 static void DrawCounter(HDC dc, RECT rc, Viewer* v)
 {
     std::wstring text = v->message;
@@ -1105,9 +1143,30 @@ static void DrawCounter(HDC dc, RECT rc, Viewer* v)
     if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0))
         font = CreateFontIndirectW(&metrics.lfMessageFont);
     HGDIOBJ old = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
+
+    const int padX = 10, padY = 4, margin = 12;
+    RECT measured = {};
+    DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+
+    // Never larger than the window, and never outside it.
+    int w = std::min<int>(measured.right - measured.left + padX * 2, rc.right - rc.left);
+    int h = std::min<int>(measured.bottom - measured.top + padY * 2, rc.bottom - rc.top);
+    RECT box;
+    box.left = rc.left + (rc.right - rc.left - w) / 2;
+    box.top = std::max<int>(rc.top, rc.bottom - margin - h);
+    box.right = box.left + w;
+    box.bottom = box.top + h;
+
+    ShadeRect(dc, box);
+
+    RECT inner = box;
+    if (w > padX * 2) InflateRect(&inner, -padX, 0);
+    int oldMode = SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, RGB(255, 255, 255));
-    SetBkColor(dc, RGB(0, 0, 0));
-    DrawTextW(dc, text.c_str(), -1, &rc, DT_CENTER | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+    DrawTextW(dc, text.c_str(), -1, &inner,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+    SetBkMode(dc, oldMode);
+
     SelectObject(dc, old);
     if (font) DeleteObject(font);
 }
