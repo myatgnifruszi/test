@@ -13,7 +13,6 @@
 #include <propidl.h>
 #include <commctrl.h>
 #include <shlobj.h>
-#include <shobjidl.h>
 #include <shlwapi.h>
 #include <wincodec.h>
 #include <stdint.h>
@@ -33,8 +32,6 @@ extern "C" {
 // ================================================================ Settings
 
 static const bool   kEnableLog = false;   // true = write ZipImageViewer.log
-static const bool   kResizeWindow = true; // size and center the standalone viewer
-static const bool   kTopMost = true;      // keep it above the taskbar
 static const bool   kConfineCursor = true;  // hold the pointer on this monitor while zoomed
 static const UINT   kCounterMs = 100;     // counter hides after this idle time
 static const size_t kCacheMB = 512;       // memory for extracted pages
@@ -44,8 +41,8 @@ static HINSTANCE g_module;
 static const wchar_t kClass[] = L"DOpusZipImageViewer";
 static const wchar_t kZoomClass[] = L"DOpusZipImageZoom";
 static const UINT kPageReady = WM_APP + 1;
-static const UINT_PTR kFitTimer = 1, kCenterTimer = 2, kCounterTimer = 3, kZoomTimer = 4;
-static int g_extraW = -1, g_extraH = -1;
+static const UINT kTurnFile = WM_APP + 2;   // wParam = DVIEWERACTION_PREV or _NEXT
+static const UINT_PTR kCounterTimer = 1, kZoomTimer = 2;
 
 // {C4A7D2E1-5B38-4A9C-9E64-1F0B7A83D516}
 static const GUID kPluginGuid =
@@ -841,20 +838,17 @@ void Session::DecodeLoop()
     if (SUCCEEDED(init)) CoUninitialize();
 }
 
-// ================================================================ Viewer and placement
+// ================================================================ Viewer
 
 struct Viewer {
     std::unique_ptr<Session> session;
     std::shared_ptr<Picture> shown;
     size_t page = 0;
     std::wstring message;
-    int wheel = 0, fitTries = 0;
+    int wheel = 0;
     bool counter = false;
     POINT last = {};
     HHOOK keys = nullptr;         // keyboard interception
-
-    ITaskbarList2* taskbar = nullptr;
-    HWND marked = nullptr;        // window the taskbar treats as full screen
 
     RECT view = {};               // the fitted image, client coordinates
     HWND zoom = nullptr;          // exists while the button is held
@@ -870,99 +864,15 @@ static MONITORINFO Monitor(HWND hwnd)
     return mi;
 }
 
-static HWND FloatingRoot(HWND hwnd)
-{
-    if (!kResizeWindow) return nullptr;
-    HWND root = GetAncestor(hwnd, GA_ROOT);
-    wchar_t cls[64] = {};
-    GetClassNameW(root, cls, 64);
-    if (lstrcmpiW(cls, L"dopus.viewpicframe") != 0 || IsIconic(root)) return nullptr;
-    return root;
-}
-
-// Tells the taskbar to stay behind this window. Pass null to undo.
-static void MarkFullscreen(Viewer* v, HWND window)
-{
-    if (!v->taskbar || v->marked == window) return;
-    if (v->marked) v->taskbar->MarkFullscreenWindow(v->marked, FALSE);
-    if (window) v->taskbar->MarkFullscreenWindow(window, TRUE);
-    v->marked = window;
-}
-
-static void Place(HWND root, int w, int h)
-{
-    MONITORINFO mi = Monitor(root);
-    const RECT& m = mi.rcMonitor;
-    int x = m.left + (m.right - m.left - w) / 2;
-    int y = m.top + (m.bottom - m.top - h) / 2;
-
-    bool isTop = (GetWindowLongPtrW(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
-    RECT now;
-    GetWindowRect(root, &now);
-    if (now.left != x || now.top != y || now.right - now.left != w ||
-        now.bottom - now.top != h || (kTopMost && !isTop))
-        SetWindowPos(root, kTopMost ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, w, h,
-                     SWP_NOACTIVATE);
-}
-
-static void Center(HWND hwnd)
-{
-    HWND root = FloatingRoot(hwnd);
-    if (!root || IsZoomed(root) || GetCapture()) return;
-    RECT r;
-    GetWindowRect(root, &r);
-    Place(root, r.right - r.left, r.bottom - r.top);
-}
-
+// The area pages are pre-scaled for: the client area, or the monitor if still empty.
 static SIZE Box(HWND hwnd)
 {
-    HWND root = FloatingRoot(hwnd);
+    RECT rc;
+    GetClientRect(hwnd, &rc);
+    if (rc.right > 0 && rc.bottom > 0) return { rc.right, rc.bottom };
     MONITORINFO mi = Monitor(hwnd);
-    int mw = mi.rcMonitor.right - mi.rcMonitor.left;
-    int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
-    if (!root) {
-        RECT rc;
-        GetClientRect(hwnd, &rc);
-        if (rc.right > 0 && rc.bottom > 0) return { rc.right, rc.bottom };
-        return { mw, mh };
-    }
-    if (g_extraW >= 0) return { mw - g_extraW, mh - g_extraH };
-    RECT frame = { 0, 0, 0, 0 };
-    AdjustWindowRectEx(&frame, (DWORD)GetWindowLongPtrW(root, GWL_STYLE), FALSE,
-                       (DWORD)GetWindowLongPtrW(root, GWL_EXSTYLE));
-    return { mw - (frame.right - frame.left), mh - (frame.bottom - frame.top) };
-}
-
-static bool FitWindow(HWND hwnd, Viewer* v)
-{
-    HWND root = FloatingRoot(hwnd);
-    if (!root || IsZoomed(root) || !v->shown) return true;
-
-    RECT client, frame;
-    GetClientRect(hwnd, &client);
-    GetWindowRect(root, &frame);
-    if (client.right <= 0 || client.bottom <= 0) return false;
-
-    MONITORINFO mi = Monitor(root);
-    int mw = mi.rcMonitor.right - mi.rcMonitor.left;
-    int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
-    g_extraW = (frame.right - frame.left) - client.right;
-    g_extraH = (frame.bottom - frame.top) - client.bottom;
-    if (v->session) {
-        EnterCriticalSection(&v->session->cs);
-        v->session->boxW = std::max(1, mw - g_extraW);
-        v->session->boxH = std::max(1, mh - g_extraH);
-        LeaveCriticalSection(&v->session->cs);
-    }
-
-    const Image& img = v->shown->full;
-    double scale = std::min({ 1.0, (double)(mw - g_extraW) / img.width,
-                              (double)(mh - g_extraH) / img.height });
-    // No minimum picture area, so small images are not padded.
-    int w = std::max(1, (int)(img.width * scale + 0.5)) + g_extraW;
-    int h = std::max(1, (int)(img.height * scale + 0.5)) + g_extraH;
-    Place(root, std::min(w, mw), std::min(h, mh));
-    return true;
+    return { mi.rcMonitor.right - mi.rcMonitor.left,
+             mi.rcMonitor.bottom - mi.rcMonitor.top };
 }
 
 // ================================================================ Drawing
@@ -1257,14 +1167,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 
     v->shown = picture;
     v->message.clear();
-    v->fitTries = 0;
-    if (kTopMost) {
-        HWND root = FloatingRoot(hwnd);
-        if (root) MarkFullscreen(v, root);
-    }
-    FitWindow(hwnd, v);
-    LockView(hwnd, v);      // also needed when the window size did not change
-    SetTimer(hwnd, kFitTimer, 30, nullptr);
+    LockView(hwnd, v);
     UpdateZoom(hwnd, v);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
@@ -1282,53 +1185,60 @@ static void GoTo(HWND hwnd, Viewer* v, long long page)
     else PostMessageW(hwnd, kPageReady, v->page, 0);
 }
 
-// Returns false when Opus should handle the wheel (before first / after last page).
+// Moves by pages. Stepping past either end asks Opus for the neighbouring file.
+static void StepPage(HWND hwnd, Viewer* v, long long step)
+{
+    if (!v->session || step == 0) return;
+
+    if (step < 0 && v->page == 0) {
+        v->wheel = 0;
+        PostMessageW(hwnd, kTurnFile, DVIEWERACTION_PREV, 0);
+        return;
+    }
+    if (step > 0 && v->page + 1 >= v->session->archive.pages.size()) {
+        v->wheel = 0;
+        PostMessageW(hwnd, kTurnFile, DVIEWERACTION_NEXT, 0);
+        return;
+    }
+    GoTo(hwnd, v, (long long)v->page + step);
+    ShowCounter(hwnd, v);
+}
+
+// Returns false only when there is no archive, so Opus can handle the wheel.
 static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
 {
     if (!v->session) return false;
-    int delta = GET_WHEEL_DELTA_WPARAM(wp);
-    bool atStart = delta > 0 && v->page == 0;
-    bool atEnd = delta < 0 && v->page + 1 >= v->session->slots.size();
-    if (atStart || atEnd) {
-        v->wheel = 0;
-        return v->zoom != nullptr;
-    }
-
-    v->wheel += delta;
+    v->wheel += GET_WHEEL_DELTA_WPARAM(wp);
     int notches = v->wheel / WHEEL_DELTA;
     v->wheel %= WHEEL_DELTA;
-    if (notches) {
-        GoTo(hwnd, v, (long long)v->page - notches);
-        ShowCounter(hwnd, v);
-    }
+    if (notches) StepPage(hwnd, v, -notches);
     return true;
 }
 
-// Same rule for keys: false lets Opus move to the previous / next file.
-// Space is deliberately not handled here, so it always goes to Opus.
+// False leaves the key to Opus / QuickShow.
 static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
 {
+    if (key == VK_SPACE) return false;
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || !v->session) return false;
-    long long page = (long long)v->page;
-    long long last = (long long)v->session->slots.size() - 1;
-    long long target;
+
     switch (key) {
     case VK_LEFT: case VK_UP: case VK_PRIOR: case VK_BACK:
-        target = page - 1; break;
+        StepPage(hwnd, v, -1);
+        return true;
     case VK_RIGHT: case VK_DOWN: case VK_NEXT:
-        target = page + 1; break;
-    case VK_HOME:
-        target = 0; break;
-    case VK_END:
-        target = last; break;
+        StepPage(hwnd, v, 1);
+        return true;
+    case VK_HOME: case VK_END: {
+        // Jumps stay inside the current archive.
+        long long target = key == VK_HOME ? 0 : (long long)v->session->slots.size() - 1;
+        if (target == (long long)v->page) return v->zoom != nullptr;
+        GoTo(hwnd, v, target);
+        ShowCounter(hwnd, v);
+        return true;
+    }
     default:
         return false;
     }
-    target = std::max(0LL, std::min(last, target));
-    if (target == page) return v->zoom != nullptr;
-    GoTo(hwnd, v, target);
-    ShowCounter(hwnd, v);
-    return true;
 }
 
 // ================================================================ Keyboard hook
@@ -1354,7 +1264,8 @@ static HWND ViewerFor(HWND target)
 static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 {
     MSG* m = reinterpret_cast<MSG*>(lp);
-    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN) {
+    if (code == HC_ACTION && wp == PM_REMOVE && m->message == WM_KEYDOWN &&
+        m->wParam != VK_SPACE) {
         HWND viewer = ViewerFor(m->hwnd);
         Viewer* v = viewer
             ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
@@ -1367,7 +1278,6 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 
 static void Clear(HWND hwnd, Viewer* v)
 {
-    KillTimer(hwnd, kFitTimer);
     KillTimer(hwnd, kCounterTimer);
     EndZoom(hwnd, v);
     v->session.reset();
@@ -1416,18 +1326,19 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         GetCursorPos(&v->last);
         v->keys = SetWindowsHookExW(WH_GETMESSAGE, KeyHook, nullptr, GetCurrentThreadId());
         if (!v->keys) Log(L"Keyboard hook failed " + std::to_wstring(GetLastError()));
-        if (SUCCEEDED(CoCreateInstance(CLSID_TaskbarList, nullptr, CLSCTX_INPROC_SERVER,
-                                       IID_ITaskbarList2,
-                                       reinterpret_cast<void**>(&v->taskbar))) &&
-            FAILED(v->taskbar->HrInit())) {
-            v->taskbar->Release();
-            v->taskbar = nullptr;
-        }
-        SetTimer(hwnd, kCenterTimer, 200, nullptr);
         return 0;
 
     case DVPLUGINMSG_LOADW:
         return Load(hwnd, v, reinterpret_cast<const wchar_t*>(lp));
+
+    case kTurnFile: {
+        // Opus may load another file or destroy this window during the call,
+        // so v must not be used afterwards.
+        NMHDR nmh = { hwnd, static_cast<UINT_PTR>(wp), static_cast<UINT>(DVPN_BUTTONACTION) };
+        SendMessageW(GetParent(hwnd), WM_NOTIFY, nmh.idFrom,
+                     reinterpret_cast<LPARAM>(&nmh));
+        return 0;
+    }
 
     case kPageReady: {
         if (!v->session || wp != v->page) return 0;
@@ -1473,9 +1384,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_GETCAPABILITIES:
         return VPCAPABILITY_WANTFOCUS | VPCAPABILITY_WANTMOUSEWHEEL |
                VPCAPABILITY_HASACCELERATORS;
-
-    case DVPLUGINMSG_PREVENTAUTOSIZE:
-        return kResizeWindow;
 
     case DVPLUGINMSG_TRANSLATEACCEL: {
         MSG* m = reinterpret_cast<MSG*>(lp);
@@ -1530,16 +1438,19 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             KillTimer(hwnd, kCounterTimer);
             v->counter = false;
             InvalidateRect(hwnd, nullptr, FALSE);
-        } else if (wp == kFitTimer) {
-            if (FitWindow(hwnd, v) || ++v->fitTries > 20) KillTimer(hwnd, kFitTimer);
-        } else if (wp == kCenterTimer && !v->zoom) {
-            Center(hwnd);
         }
         return 0;
 
     case DVPLUGINMSG_RESIZE:
     case DVPLUGINMSG_REDRAW:
     case WM_SIZE:
+        if (v->session) {    // pre-scale later pages for the new size
+            SIZE box = Box(hwnd);
+            EnterCriticalSection(&v->session->cs);
+            v->session->boxW = std::max(1, (int)box.cx);
+            v->session->boxH = std::max(1, (int)box.cy);
+            LeaveCriticalSection(&v->session->cs);
+        }
         LockView(hwnd, v);
         UpdateZoom(hwnd, v);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1556,9 +1467,6 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (v->keys) UnhookWindowsHookEx(v->keys);
         v->keys = nullptr;
         Clear(hwnd, v);
-        MarkFullscreen(v, nullptr);
-        if (v->taskbar) v->taskbar->Release();
-        v->taskbar = nullptr;
         return 0;
 
     case WM_NCDESTROY:
