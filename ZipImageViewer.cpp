@@ -48,6 +48,9 @@ static const UINT_PTR kCounterTimer = 1, kZoomTimer = 2;
 static const GUID kPluginGuid =
     { 0xc4a7d2e1, 0x5b38, 0x4a9c, { 0x9e, 0x64, 0x1f, 0x0b, 0x7a, 0x83, 0xd5, 0x16 } };
 
+static int Width(const RECT& r) { return r.right - r.left; }
+static int Height(const RECT& r) { return r.bottom - r.top; }
+
 // ================================================================ Paths and log
 
 static std::wstring ModulePath()
@@ -215,6 +218,19 @@ struct Picture {
     Image fit;   // downscaled copy; empty if the image already fits
 };
 
+// Scale at which the image exactly fits inside a w x h box.
+static double FitScale(const Image& img, int w, int h)
+{
+    return std::min((double)w / img.width, (double)h / img.height);
+}
+
+// Image size at the given scale, rounded, at least 1 x 1.
+static SIZE Scaled(const Image& img, double scale)
+{
+    return { std::max(1L, (LONG)(img.width * scale + 0.5)),
+             std::max(1L, (LONG)(img.height * scale + 0.5)) };
+}
+
 static bool DecodeJpeg(const std::vector<BYTE>& data, Image& img)
 {
     const Codecs& c = GetCodecs();
@@ -335,10 +351,9 @@ static bool DecodeWic(IWICImagingFactory* factory, const std::vector<BYTE>& data
 static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH)
 {
     const Image& src = pic.full;
-    double scale = std::min((double)boxW / src.width, (double)boxH / src.height);
+    double scale = FitScale(src, boxW, boxH);
     if (!factory || scale >= 1.0) return;
-    int w = std::max(1, (int)(src.width * scale + 0.5));
-    int h = std::max(1, (int)(src.height * scale + 0.5));
+    SIZE size = Scaled(src, scale);
 
     IWICBitmap* bitmap = nullptr;
     IWICBitmapScaler* scaler = nullptr;
@@ -347,9 +362,10 @@ static void Shrink(IWICImagingFactory* factory, Picture& pic, int boxW, int boxH
             src.width, src.height, GUID_WICPixelFormat32bppBGRA, src.width * 4,
             (UINT)src.pixels.size(), const_cast<BYTE*>(src.pixels.data()), &bitmap)) &&
         SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
-        SUCCEEDED(scaler->Initialize(bitmap, w, h, WICBitmapInterpolationModeFant)) &&
-        pic.fit.Allocate(w, h) &&
-        SUCCEEDED(scaler->CopyPixels(nullptr, w * 4, (UINT)pic.fit.pixels.size(),
+        SUCCEEDED(scaler->Initialize(bitmap, size.cx, size.cy,
+                                     WICBitmapInterpolationModeFant)) &&
+        pic.fit.Allocate(size.cx, size.cy) &&
+        SUCCEEDED(scaler->CopyPixels(nullptr, size.cx * 4, (UINT)pic.fit.pixels.size(),
                                      pic.fit.pixels.data()));
     if (!ok) pic.fit = Image();
     if (scaler) scaler->Release();
@@ -386,7 +402,7 @@ static bool Decode(IWICImagingFactory* factory, const std::vector<BYTE>& data,
             int a = img.pixels[i + 3];
             if (a == 255) continue;
             for (int k = 0; k < 3; ++k)
-                img.pixels[i + k] = (BYTE)((img.pixels[i + k] * a + 255 * (255 - a)) / 255);
+                img.pixels[i + k] = (BYTE)(img.pixels[i + k] * a / 255 + 255 - a);
         }
     }
     return ok;
@@ -733,8 +749,7 @@ static bool ProbeDimensions(Archive& archive, SIZE& size)
     if (!ok) ok = ProbeWic(data, w, h);
 
     if (!ok || w <= 0 || h <= 0 || w > 65535 || h > 65535) return false;
-    size.cx = (LONG)w;
-    size.cy = (LONG)h;
+    size = { (LONG)w, (LONG)h };
     return true;
 }
 
@@ -775,20 +790,30 @@ struct Session {
         DeleteCriticalSection(&cs);
     }
 
-    std::vector<size_t> Window() const
-    {
-        std::vector<size_t> result;
-        for (int step : { 0, 1, 2, -1 }) {
-            long long p = (long long)want + step;
-            if (p >= 0 && p < (long long)slots.size()) result.push_back((size_t)p);
-        }
-        return result;
-    }
-
+    // True for pages in the cache window: want - 1 .. want + 2.
     bool Near(size_t p) const
     {
-        std::vector<size_t> w = Window();
-        return std::find(w.begin(), w.end(), p) != w.end();
+        long long delta = (long long)p - (long long)want;
+        return delta >= -1 && delta <= 2;
+    }
+
+    // First page of the window, most urgent first, that matches; slots.size() if none.
+    template <class Pred>
+    size_t FirstInWindow(Pred pred) const
+    {
+        for (int step : { 0, 1, 2, -1 }) {
+            size_t p = want + (size_t)step;   // before page 0 this wraps out of range
+            if (p < slots.size() && pred(slots[p])) return p;
+        }
+        return slots.size();
+    }
+
+    void SetBox(SIZE box)
+    {
+        EnterCriticalSection(&cs);
+        boxW = std::max(1, (int)box.cx);
+        boxH = std::max(1, (int)box.cy);
+        LeaveCriticalSection(&cs);
     }
 
     void Deliver(size_t page, std::vector<BYTE>& data, bool ok)
@@ -821,18 +846,17 @@ struct Session {
         return 0;
     }
 
-    bool Open(const wchar_t* path, HWND window, int w, int h)
+    bool Open(const wchar_t* path, HWND window, SIZE box)
     {
         if (!archive.Open(path)) return false;
         GetCodecs();
         hwnd = window;
-        boxW = std::max(1, w);
-        boxH = std::max(1, h);
+        SetBox(box);
         slots.resize(archive.pages.size());
 
         SYSTEM_INFO si;
         GetSystemInfo(&si);
-        int decoders = std::max(1, std::min(3, (int)si.dwNumberOfProcessors - 1));
+        int decoders = std::clamp((int)si.dwNumberOfProcessors - 1, 1, 3);
         threads.push_back(CreateThread(nullptr, 0, ExtractThread, this, 0, nullptr));
         for (int i = 0; i < decoders; ++i)
             threads.push_back(CreateThread(nullptr, 0, DecodeThread, this, 0, nullptr));
@@ -911,21 +935,17 @@ void Session::Extract(size_t page)
 void Session::ExtractLoop()
 {
     for (;;) {
-        size_t page = 0;
+        size_t page;
         EnterCriticalSection(&cs);
         for (;;) {
             if (stop) {
                 LeaveCriticalSection(&cs);
                 return;
             }
-            bool found = false;
-            for (size_t p : Window())
-                if (!slots[p].bytes && !slots[p].picture && !slots[p].failed) {
-                    page = p;
-                    found = true;
-                    break;
-                }
-            if (found) break;
+            page = FirstInWindow([](const Slot& s) {
+                return !s.bytes && !s.picture && !s.failed;
+            });
+            if (page < slots.size()) break;
             SleepConditionVariableCS(&cv, &cs, INFINITE);
         }
         LeaveCriticalSection(&cs);
@@ -948,12 +968,9 @@ void Session::DecodeLoop()
 
     EnterCriticalSection(&cs);
     while (!stop) {
-        size_t page = slots.size();
-        for (size_t p : Window())
-            if (slots[p].bytes && !slots[p].picture && !slots[p].busy && !slots[p].failed) {
-                page = p;
-                break;
-            }
+        size_t page = FirstInWindow([](const Slot& s) {
+            return s.bytes && !s.picture && !s.busy && !s.failed;
+        });
         if (page == slots.size()) {
             SleepConditionVariableCS(&cv, &cs, INFINITE);
             continue;
@@ -1027,24 +1044,18 @@ static SIZE Box(HWND hwnd)
 {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    if (rc.right > 0 && rc.bottom > 0) return { rc.right, rc.bottom };
-    MONITORINFO mi = Monitor(hwnd);
-    return { mi.rcMonitor.right - mi.rcMonitor.left,
-             mi.rcMonitor.bottom - mi.rcMonitor.top };
+    if (IsRectEmpty(&rc)) rc = Monitor(hwnd).rcMonitor;
+    return { Width(rc), Height(rc) };
 }
 
 // ================================================================ Drawing
 
-static RECT FitRect(HWND hwnd, const Image& img)
+// Centers the image in the client area, shrinking it if needed but never enlarging.
+static RECT FitRect(const RECT& client, const Image& img)
 {
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    double scale = std::min({ 1.0, (double)rc.right / img.width,
-                              (double)rc.bottom / img.height });
-    int w = std::max(1, (int)(img.width * scale + 0.5));
-    int h = std::max(1, (int)(img.height * scale + 0.5));
-    int x = (rc.right - w) / 2, y = (rc.bottom - h) / 2;
-    return { x, y, x + w, y + h };
+    SIZE s = Scaled(img, std::min(1.0, FitScale(img, client.right, client.bottom)));
+    LONG x = (client.right - s.cx) / 2, y = (client.bottom - s.cy) / 2;
+    return { x, y, x + s.cx, y + s.cy };
 }
 
 // Recalculates the fitted image box for the current image and client size.
@@ -1054,20 +1065,19 @@ static void LockView(HWND hwnd, Viewer* v)
     if (!v->shown) return;
     RECT rc;
     GetClientRect(hwnd, &rc);
-    if (rc.right > 0 && rc.bottom > 0) v->view = FitRect(hwnd, v->shown->full);
+    if (!IsRectEmpty(&rc)) v->view = FitRect(rc, v->shown->full);
 }
 
 // Keeps the zoomed image covering the zoom window: offset stays in [view - image, 0].
 static int ClampPan(int offset, int imageLength, int viewLength)
 {
-    int lowest = std::min(0, viewLength - imageLength);
-    return std::max(lowest, std::min(0, offset));
+    return std::min(0, std::max(offset, viewLength - imageLength));
 }
 
-// True if the fitted image is smaller than its native size.
-static bool Shrunk(const RECT& fit, const Image& img)
+// True if the image is on screen at less than its native size.
+static bool CanZoom(const RECT& fit, const Image& img)
 {
-    return fit.right - fit.left < img.width || fit.bottom - fit.top < img.height;
+    return !IsRectEmpty(&fit) && (Width(fit) < img.width || Height(fit) < img.height);
 }
 
 static BITMAPINFO DibInfo(int width, int height)
@@ -1081,14 +1091,15 @@ static BITMAPINFO DibInfo(int width, int height)
     return bi;
 }
 
-static void Draw(HDC dc, const Image& img, int x, int y, int w, int h)
+static void Draw(HDC dc, const Image& img, const RECT& dst)
 {
     BITMAPINFO bi = DibInfo(img.width, img.height);
+    int w = Width(dst), h = Height(dst);
     bool exact = w == img.width && h == img.height;
     SetStretchBltMode(dc, exact ? COLORONCOLOR : HALFTONE);
     SetBrushOrgEx(dc, 0, 0, nullptr);
-    StretchDIBits(dc, x, y, w, h, 0, 0, img.width, img.height, img.pixels.data(), &bi,
-                  DIB_RGB_COLORS, SRCCOPY);
+    StretchDIBits(dc, dst.left, dst.top, w, h, 0, 0, img.width, img.height,
+                  img.pixels.data(), &bi, DIB_RGB_COLORS, SRCCOPY);
 }
 
 typedef BOOL(WINAPI* AlphaBlendFn)(HDC, int, int, int, int, HDC, int, int, int, int,
@@ -1118,7 +1129,7 @@ static void ShadeRect(HDC dc, const RECT& box)
             *static_cast<DWORD*>(bits) = 0;   // black
             HGDIOBJ old = SelectObject(source, pixel);
             BLENDFUNCTION mode = { AC_SRC_OVER, 0, 128, 0 };
-            done = blend(dc, box.left, box.top, box.right - box.left, box.bottom - box.top,
+            done = blend(dc, box.left, box.top, Width(box), Height(box),
                          source, 0, 0, 1, 1, mode) != FALSE;
             SelectObject(source, old);
         }
@@ -1129,7 +1140,7 @@ static void ShadeRect(HDC dc, const RECT& box)
     if (!done) FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
 }
 
-static void DrawCounter(HDC dc, RECT rc, Viewer* v)
+static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 {
     std::wstring text = v->message;
     if (text.empty() && v->counter && v->session)
@@ -1144,18 +1155,23 @@ static void DrawCounter(HDC dc, RECT rc, Viewer* v)
         font = CreateFontIndirectW(&metrics.lfMessageFont);
     HGDIOBJ old = SelectObject(dc, font ? font : GetStockObject(DEFAULT_GUI_FONT));
 
-    const int padX = 10, padY = 4, margin = 12;
+    // Padding follows the active font, so it scales with DPI and system text size.
+    TEXTMETRICW tm = {};
+    GetTextMetricsW(dc, &tm);
+    int padX = std::max(1L, tm.tmAveCharWidth);
+    int padY = std::max(1L, tm.tmHeight / 8);
+
     RECT measured = {};
     DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Never larger than the window, and never outside it.
-    int w = std::min<int>(measured.right - measured.left + padX * 2, rc.right - rc.left);
-    int h = std::min<int>(measured.bottom - measured.top + padY * 2, rc.bottom - rc.top);
+    // Centered, flush with the bottom edge, and never larger than the window.
+    int w = std::min(Width(measured) + padX * 2, Width(rc));
+    int h = std::min(Height(measured) + padY * 2, Height(rc));
     RECT box;
-    box.left = rc.left + (rc.right - rc.left - w) / 2;
-    box.top = std::max<int>(rc.top, rc.bottom - margin - h);
+    box.left = rc.left + (Width(rc) - w) / 2;
     box.right = box.left + w;
-    box.bottom = box.top + h;
+    box.bottom = rc.bottom;
+    box.top = box.bottom - h;
 
     ShadeRect(dc, box);
 
@@ -1177,19 +1193,16 @@ static void Paint(HWND hwnd, Viewer* v)
     HDC screen = BeginPaint(hwnd, &ps);
     RECT rc;
     GetClientRect(hwnd, &rc);
-    if (rc.right > 0 && rc.bottom > 0) {
+    if (!IsRectEmpty(&rc)) {
         HDC dc = CreateCompatibleDC(screen);
         HBITMAP buffer = CreateCompatibleBitmap(screen, rc.right, rc.bottom);
         HGDIOBJ old = SelectObject(dc, buffer);
         FillRect(dc, &rc, GetSysColorBrush(kBackColor));
 
         if (v->shown && !IsRectEmpty(&v->view)) {
-            const Image& full = v->shown->full;
-            const RECT& dst = v->view;
-            int w = dst.right - dst.left, h = dst.bottom - dst.top;
             const Image& fit = v->shown->fit;
-            bool useFit = !fit.pixels.empty() && fit.width >= w;
-            Draw(dc, useFit ? fit : full, dst.left, dst.top, w, h);
+            bool useFit = !fit.pixels.empty() && fit.width >= Width(v->view);
+            Draw(dc, useFit ? fit : v->shown->full, v->view);
         }
         if (!v->zoom || !IsWindowVisible(v->zoom)) DrawCounter(dc, rc, v);
 
@@ -1210,8 +1223,7 @@ static void PaintZoom(HWND zoom, Viewer* v)
     HDC dc = BeginPaint(zoom, &ps);
     if (v->shown) {
         const Image& img = v->shown->full;
-        int w = v->zoomRect.right - v->zoomRect.left;
-        int h = v->zoomRect.bottom - v->zoomRect.top;
+        int w = Width(v->zoomRect), h = Height(v->zoomRect);
         if (w > 0 && h > 0 && w <= img.width && h <= img.height) {
             int sx = -ClampPan(v->panX, img.width, w);
             int sy = -ClampPan(v->panY, img.height, h);
@@ -1250,31 +1262,27 @@ static LRESULT CALLBACK ZoomProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-// Position within [lo, hi) as 0.0 to 1.0, clamped.
-static double Normalize(LONG pos, LONG lo, LONG hi)
+// Position along a run of `length` pixels as 0.0 to 1.0.
+static double Normalize(LONG offset, LONG length)
 {
-    double t = (double)(pos - lo) / std::max(1L, hi - lo - 1);
-    return std::max(0.0, std::min(1.0, t));
+    return std::clamp((double)offset / std::max(1L, length - 1), 0.0, 1.0);
 }
 
 // Lays out one axis of the zoom against the monitor edges.
 static void ZoomAxis(LONG boxLo, LONG boxHi, LONG screenLo, LONG screenHi,
                      int imageLength, LONG cursor, int& pos, int& length, int& pan)
 {
-    int screenLength = (int)(screenHi - screenLo);
-    length = std::min(imageLength, screenLength);
+    LONG screenLength = screenHi - screenLo;
+    length = std::min<int>(imageLength, screenLength);
 
-    if (imageLength >= screenLength) {
-        pos = screenLo;              // fill the screen on this axis
-    } else {
-        // Whole image fits: center on the fitted box, but stay on screen.
-        LONG centered = (boxLo + boxHi - length) / 2;
-        pos = std::max(screenLo, std::min(screenHi - length, centered));
-    }
+    // Centered on the fitted box but kept on screen. An image at least as long
+    // as the screen leaves only one valid position: screenLo.
+    pos = std::clamp<LONG>((boxLo + boxHi - length) / 2, screenLo, screenHi - length);
 
     // Cursor right/down reveals the right/bottom, so the image moves the other way.
-    double t = Normalize(cursor, screenLo, screenHi);
-    pan = ClampPan(-(int)(t * (imageLength - length) + 0.5), imageLength, length);
+    // The result is always within [length - imageLength, 0].
+    double t = Normalize(cursor - screenLo, screenLength);
+    pan = -(int)(t * (imageLength - length) + 0.5);
 }
 
 // Places the zoom window and maps the cursor on the monitor to the 1:1 image.
@@ -1284,7 +1292,7 @@ static void UpdateZoom(HWND hwnd, Viewer* v)
     const Image& img = v->shown->full;
 
     RECT box = v->view;
-    if (IsRectEmpty(&box) || !Shrunk(box, img)) {   // e.g. turned to a small page
+    if (!CanZoom(box, img)) {   // e.g. turned to a small page
         if (kConfineCursor) ClipCursor(nullptr);
         if (IsWindowVisible(v->zoom)) {
             ShowWindow(v->zoom, SW_HIDE);
@@ -1318,15 +1326,12 @@ static void UpdateZoom(HWND hwnd, Viewer* v)
 
 static void BeginZoom(HWND hwnd, Viewer* v)
 {
-    if (v->zoom || !v->shown) return;
+    if (v->zoom || !v->shown || !CanZoom(v->view, v->shown->full)) return;
 
-    const Image& img = v->shown->full;
-    RECT box = v->view;
-    if (IsRectEmpty(&box) || !Shrunk(box, img)) return;   // already at native size
     POINT p;
     GetCursorPos(&p);
     ScreenToClient(hwnd, &p);
-    if (!PtInRect(&box, p)) return;         // click was beside the image
+    if (!PtInRect(&v->view, p)) return;     // click was beside the image
 
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (GetForegroundWindow() != root) SetForegroundWindow(root);
@@ -1382,8 +1387,7 @@ static void NotifySize(HWND hwnd, Viewer* v)
     nm.hdr.hwndFrom = hwnd;
     nm.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(hwnd));
     nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
-    nm.szSize.cx = v->shown->full.width;
-    nm.szSize.cy = v->shown->full.height;
+    nm.szSize = { v->shown->full.width, v->shown->full.height };
     SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
 }
 
@@ -1407,7 +1411,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 static void GoTo(HWND hwnd, Viewer* v, long long page)
 {
     if (!v->session) return;
-    page = std::max(0LL, std::min((long long)v->session->slots.size() - 1, page));
+    page = std::clamp(page, 0LL, (long long)v->session->slots.size() - 1);
     if (page == (long long)v->page) return;
     v->page = (size_t)page;
     v->message.clear();
@@ -1421,14 +1425,10 @@ static void StepPage(HWND hwnd, Viewer* v, long long step)
 {
     if (!v->session || step == 0) return;
 
-    if (step < 0 && v->page == 0) {
+    if (step < 0 ? v->page == 0 : v->page + 1 >= v->session->slots.size()) {
         v->wheel = 0;
-        PostMessageW(hwnd, kTurnFile, DVIEWERACTION_PREV, 0);
-        return;
-    }
-    if (step > 0 && v->page + 1 >= v->session->archive.pages.size()) {
-        v->wheel = 0;
-        PostMessageW(hwnd, kTurnFile, DVIEWERACTION_NEXT, 0);
+        PostMessageW(hwnd, kTurnFile,
+                     step < 0 ? DVIEWERACTION_PREV : DVIEWERACTION_NEXT, 0);
         return;
     }
     GoTo(hwnd, v, (long long)v->page + step);
@@ -1446,10 +1446,9 @@ static bool HandleWheel(HWND hwnd, Viewer* v, WPARAM wp)
     return true;
 }
 
-// False leaves the key to Opus / QuickShow.
+// False leaves the key (Space included) to Opus / QuickShow.
 static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
 {
-    if (key == VK_SPACE) return false;
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || !v->session) return false;
 
     switch (key) {
@@ -1527,8 +1526,7 @@ static BOOL Load(HWND hwnd, Viewer* v, const wchar_t* path)
     Clear(hwnd, v);
     if (!path) return FALSE;
     v->session.reset(new Session);
-    SIZE box = Box(hwnd);
-    if (!v->session->Open(path, hwnd, box.cx, box.cy)) {
+    if (!v->session->Open(path, hwnd, Box(hwnd))) {
         v->session.reset();
         return FALSE;
     }
@@ -1595,8 +1593,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         info->dwFlags |= DVPFIF_CanReturnViewer;
         info->wMajorType = DVPMajorType_Image;
         info->wMinorType = 0;
-        info->szImageSize.cx = v->shown->full.width;
-        info->szImageSize.cy = v->shown->full.height;
+        info->szImageSize = { v->shown->full.width, v->shown->full.height };
         info->iNumBits = 24;
         return TRUE;
     }
@@ -1675,13 +1672,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case DVPLUGINMSG_RESIZE:
     case DVPLUGINMSG_REDRAW:
     case WM_SIZE:
-        if (v->session) {    // pre-scale later pages for the new size
-            SIZE box = Box(hwnd);
-            EnterCriticalSection(&v->session->cs);
-            v->session->boxW = std::max(1, (int)box.cx);
-            v->session->boxH = std::max(1, (int)box.cy);
-            LeaveCriticalSection(&v->session->cs);
-        }
+        if (v->session) v->session->SetBox(Box(hwnd));   // pre-scale later pages
         LockView(hwnd, v);
         UpdateZoom(hwnd, v);
         InvalidateRect(hwnd, nullptr, FALSE);
@@ -1764,7 +1755,7 @@ PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD flags)
 
     DWORD exStyle = (flags & DVPCVF_Border) ? WS_EX_CLIENTEDGE : 0;
     return CreateWindowExW(exStyle, kClass, L"", WS_CHILD | WS_VISIBLE,
-                           rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                           rc->left, rc->top, Width(*rc), Height(*rc),
                            parent, nullptr, g_module, nullptr);
 }
 
