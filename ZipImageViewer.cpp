@@ -32,17 +32,16 @@ extern "C" {
 // ================================================================ Settings
 
 static const bool   kEnableLog = false;   // true = write ZipImageViewer.log
-static const bool   kConfineCursor = true;  // hold the pointer on this monitor while zoomed
 static const UINT   kCounterMs = 1200;    // counter hides after this idle time
 static const size_t kCacheMB = 512;       // memory for extracted pages
 static const int    kBackColor = COLOR_BTNFACE; // fills any space around an image
 
 static HINSTANCE g_module;
 static const wchar_t kClass[] = L"DOpusZipImageViewer";
-static const wchar_t kZoomClass[] = L"DOpusZipImageZoom";
+static const wchar_t kZoomClass[] = L"DOpusZipImageViewerZoom";
 static const UINT kPageReady = WM_APP + 1;
 static const UINT kTurnFile = WM_APP + 2;   // wParam = DVIEWERACTION_PREV or _NEXT
-static const UINT_PTR kCounterTimer = 1, kZoomTimer = 2;
+static const UINT_PTR kCounterTimer = 1;
 
 // {C4A7D2E1-5B38-4A9C-9E64-1F0B7A83D516}
 static const GUID kPluginGuid =
@@ -222,6 +221,12 @@ struct Picture {
 static double FitScale(const Image& img, int w, int h)
 {
     return std::min((double)w / img.width, (double)h / img.height);
+}
+
+// Scale at which the image completely covers a w x h box.
+static double CoverScale(const Image& img, int w, int h)
+{
+    return std::max((double)w / img.width, (double)h / img.height);
 }
 
 // Image size at the given scale, rounded, at least 1 x 1.
@@ -1026,9 +1031,11 @@ struct Viewer {
     HHOOK keys = nullptr;         // keyboard interception
 
     RECT view = {};               // the fitted image, client coordinates
-    HWND zoom = nullptr;          // exists while the button is held
-    RECT zoomRect = {};           // the zoom window in screen coordinates
-    int panX = 0, panY = 0;       // zoomed image offset inside the zoom window (never > 0)
+    bool zooming = false;         // true while the button is held
+    HWND zoom = nullptr;          // fullscreen overlay, only while zooming
+    int panX = 0, panY = 0;       // zoomed image offset on the screen (never > 0)
+    HDC zoomDc = nullptr;         // cover-scaled image, rendered once per page
+    HBITMAP zoomBmp = nullptr;
 };
 
 static MONITORINFO Monitor(HWND hwnd)
@@ -1066,18 +1073,6 @@ static void LockView(HWND hwnd, Viewer* v)
     RECT rc;
     GetClientRect(hwnd, &rc);
     if (!IsRectEmpty(&rc)) v->view = FitRect(rc, v->shown->full);
-}
-
-// Keeps the zoomed image covering the zoom window: offset stays in [view - image, 0].
-static int ClampPan(int offset, int imageLength, int viewLength)
-{
-    return std::min(0, std::max(offset, viewLength - imageLength));
-}
-
-// True if the image is on screen at less than its native size.
-static bool CanZoom(const RECT& fit, const Image& img)
-{
-    return !IsRectEmpty(&fit) && (Width(fit) < img.width || Height(fit) < img.height);
 }
 
 static BITMAPINFO DibInfo(int width, int height)
@@ -1227,11 +1222,9 @@ static void Paint(HWND hwnd, Viewer* v)
             bool useFit = !fit.pixels.empty() && fit.width >= Width(v->view);
             Draw(dc, useFit ? fit : v->shown->full, v->view);
         }
-        if (!v->zoom || !IsWindowVisible(v->zoom)) {
-            RECT area = rc;
-            area.bottom = VisibleBottom(hwnd, rc);
-            DrawCounter(dc, area, v);
-        }
+        RECT area = rc;
+        area.bottom = VisibleBottom(hwnd, rc);
+        DrawCounter(dc, area, v);
 
         BitBlt(screen, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
@@ -1241,119 +1234,147 @@ static void Paint(HWND hwnd, Viewer* v)
     EndPaint(hwnd, &ps);
 }
 
-// ================================================================ 1:1 zoom
+// ================================================================ Fullscreen zoom
 
-// Copies the visible part of the image into the zoom window, pixel for pixel.
+static void FreeZoomCache(Viewer* v)
+{
+    // The DC goes first, which releases the bitmap selected into it.
+    if (v->zoomDc) DeleteDC(v->zoomDc);
+    if (v->zoomBmp) DeleteObject(v->zoomBmp);
+    v->zoomDc = nullptr;
+    v->zoomBmp = nullptr;
+}
+
+// Renders the cover-scaled image once, so that panning only has to copy pixels.
+// On failure zoomDc stays null and PaintZoom scales directly instead.
+static void PrepareZoomCache(HWND zoom, Viewer* v)
+{
+    FreeZoomCache(v);
+    if (!v->shown) return;
+    RECT screen;
+    GetClientRect(zoom, &screen);
+    if (IsRectEmpty(&screen)) return;
+
+    const Image& img = v->shown->full;
+    SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
+
+    HDC window = GetDC(zoom);
+    if (!window) return;
+    v->zoomDc = CreateCompatibleDC(window);
+    v->zoomBmp = CreateCompatibleBitmap(window, s.cx, s.cy);
+    ReleaseDC(zoom, window);
+
+    if (!v->zoomDc || !v->zoomBmp || !SelectObject(v->zoomDc, v->zoomBmp)) {
+        Log(L"Zoom cache failed");
+        FreeZoomCache(v);
+        return;
+    }
+    Draw(v->zoomDc, img, { 0, 0, s.cx, s.cy });
+}
+
+// The image covers the whole overlay, so no background fill is needed.
 static void PaintZoom(HWND zoom, Viewer* v)
 {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(zoom, &ps);
-    if (v->shown) {
-        const Image& img = v->shown->full;
-        int w = Width(v->zoomRect), h = Height(v->zoomRect);
-        if (w > 0 && h > 0 && w <= img.width && h <= img.height) {
-            int sx = -ClampPan(v->panX, img.width, w);
-            int sy = -ClampPan(v->panY, img.height, h);
-            const BYTE* rows = img.pixels.data() + (size_t)sy * img.width * 4;
-            BITMAPINFO bi = DibInfo(img.width, h);
-            SetStretchBltMode(dc, COLORONCOLOR);
-            StretchDIBits(dc, 0, 0, w, h, sx, 0, w, h, rows, &bi, DIB_RGB_COLORS, SRCCOPY);
+    RECT screen;
+    GetClientRect(zoom, &screen);
+    if (v && v->shown && !IsRectEmpty(&screen)) {
+        if (v->zoomDc) {
+            BitBlt(dc, 0, 0, Width(screen), Height(screen),
+                   v->zoomDc, -v->panX, -v->panY, SRCCOPY);
+        } else {
+            const Image& img = v->shown->full;
+            SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
+            RECT dst = { v->panX, v->panY, v->panX + s.cx, v->panY + s.cy };
+            Draw(dc, img, dst);
         }
     }
     EndPaint(zoom, &ps);
 }
 
-static LRESULT CALLBACK ZoomProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+// Maps the cursor position on the screen to the zoomed image offset.
+// force repaints even if the offset is unchanged (new zoom or new page).
+static void UpdateZoom(Viewer* v, bool force = false)
 {
-    HWND viewer = reinterpret_cast<HWND>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-    switch (msg) {
-    case WM_MOUSEACTIVATE:
-        return MA_NOACTIVATE;
-    case WM_ERASEBKGND:
-        return 1;
-    case WM_CLOSE:
-        return 0;
-    case WM_MOUSEWHEEL:
-        if (viewer) SendMessageW(viewer, WM_MOUSEWHEEL, wp, lp);
-        return 0;
-    case WM_PAINT: {
-        Viewer* v = viewer
-            ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
-        if (v) {
-            PaintZoom(hwnd, v);
-            return 0;
-        }
-        break;
-    }
-    }
-    return DefWindowProcW(hwnd, msg, wp, lp);
-}
+    if (!v->zooming || !v->zoom || !v->shown) return;
+    RECT screen;
+    GetWindowRect(v->zoom, &screen);   // the monitor rectangle it was created with
+    if (IsRectEmpty(&screen)) return;
 
-// Position along a run of `length` pixels as 0.0 to 1.0.
-static double Normalize(LONG offset, LONG length)
-{
-    return std::clamp((double)offset / std::max(1L, length - 1), 0.0, 1.0);
-}
-
-// Lays out one axis of the zoom against the monitor edges.
-static void ZoomAxis(LONG boxLo, LONG boxHi, LONG screenLo, LONG screenHi,
-                     int imageLength, LONG cursor, int& pos, int& length, int& pan)
-{
-    LONG screenLength = screenHi - screenLo;
-    length = std::min<int>(imageLength, screenLength);
-
-    // Centered on the fitted box but kept on screen. An image at least as long
-    // as the screen leaves only one valid position: screenLo.
-    pos = std::clamp<LONG>((boxLo + boxHi - length) / 2, screenLo, screenHi - length);
-
-    // Cursor right/down reveals the right/bottom, so the image moves the other way.
-    // The result is always within [length - imageLength, 0].
-    double t = Normalize(cursor - screenLo, screenLength);
-    pan = -(int)(t * (imageLength - length) + 0.5);
-}
-
-// Places the zoom window and maps the cursor on the monitor to the 1:1 image.
-static void UpdateZoom(HWND hwnd, Viewer* v)
-{
-    if (!v->zoom || !v->shown) return;
     const Image& img = v->shown->full;
-
-    RECT box = v->view;
-    if (!CanZoom(box, img)) {   // e.g. turned to a small page
-        if (kConfineCursor) ClipCursor(nullptr);
-        if (IsWindowVisible(v->zoom)) {
-            ShowWindow(v->zoom, SW_HIDE);
-            InvalidateRect(hwnd, nullptr, FALSE);
-        }
-        return;
-    }
-    MapWindowPoints(hwnd, nullptr, reinterpret_cast<POINT*>(&box), 2);
-
-    const RECT screen = Monitor(hwnd).rcMonitor;
-    if (kConfineCursor) ClipCursor(&screen);
+    SIZE s = Scaled(img, CoverScale(img, Width(screen), Height(screen)));
 
     POINT p;
     GetCursorPos(&p);
+    double tx = std::clamp((double)(p.x - screen.left) / std::max(1, Width(screen) - 1),
+                           0.0, 1.0);
+    double ty = std::clamp((double)(p.y - screen.top) / std::max(1, Height(screen) - 1),
+                           0.0, 1.0);
+    int px = -(int)(tx * std::max(0L, s.cx - Width(screen)) + 0.5);
+    int py = -(int)(ty * std::max(0L, s.cy - Height(screen)) + 0.5);
 
-    int x, y, w, h, px, py;
-    ZoomAxis(box.left, box.right, screen.left, screen.right, img.width, p.x, x, w, px);
-    ZoomAxis(box.top, box.bottom, screen.top, screen.bottom, img.height, p.y, y, h, py);
+    if (force || px != v->panX || py != v->panY) {
+        v->panX = px;
+        v->panY = py;
+        InvalidateRect(v->zoom, nullptr, FALSE);
+        UpdateWindow(v->zoom);
+    }
+}
 
-    RECT area = { x, y, x + w, y + h };
-    bool changed = px != v->panX || py != v->panY || !EqualRect(&area, &v->zoomRect);
-    v->panX = px;
-    v->panY = py;
-    v->zoomRect = area;
+static LRESULT CALLBACK ZoomProc(HWND zoom, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_NCCREATE) {
+        // Remember which viewer this overlay belongs to.
+        CREATESTRUCTW* create = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(zoom, GWLP_USERDATA,
+                          reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+        return DefWindowProcW(zoom, msg, wp, lp);
+    }
 
-    // Stays above the viewer without taking focus.
-    SetWindowPos(v->zoom, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    if (changed) InvalidateRect(v->zoom, nullptr, FALSE);
-    UpdateWindow(v->zoom);     // paint now, without waiting for the message queue
+    HWND viewer = reinterpret_cast<HWND>(GetWindowLongPtrW(zoom, GWLP_USERDATA));
+    Viewer* v = viewer
+        ? reinterpret_cast<Viewer*>(GetWindowLongPtrW(viewer, GWLP_USERDATA)) : nullptr;
+
+    switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+
+    case WM_MOUSEWHEEL:
+        if (viewer) return SendMessageW(viewer, msg, wp, lp);
+        break;
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_PAINT:
+        PaintZoom(zoom, v);
+        return 0;
+
+    case WM_NCDESTROY:
+        // Also covers Windows destroying the overlay along with its owner.
+        if (v && v->zoom == zoom) v->zoom = nullptr;
+        break;
+    }
+    return DefWindowProcW(zoom, msg, wp, lp);
+}
+
+static void EndZoom(HWND hwnd, Viewer* v)
+{
+    // Cleared first: ReleaseCapture sends WM_CAPTURECHANGED straight back to us.
+    v->zooming = false;
+    v->panX = v->panY = 0;
+    HWND zoom = v->zoom;
+    v->zoom = nullptr;
+    if (zoom) DestroyWindow(zoom);
+    FreeZoomCache(v);
+    if (GetCapture() == hwnd) ReleaseCapture();
+    InvalidateRect(hwnd, nullptr, FALSE);
 }
 
 static void BeginZoom(HWND hwnd, Viewer* v)
 {
-    if (v->zoom || !v->shown || !CanZoom(v->view, v->shown->full)) return;
+    if (v->zooming || !v->shown) return;
 
     POINT p;
     GetCursorPos(&p);
@@ -1363,38 +1384,21 @@ static void BeginZoom(HWND hwnd, Viewer* v)
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (GetForegroundWindow() != root) SetForegroundWindow(root);
 
+    RECT screen = Monitor(hwnd).rcMonitor;
     v->zoom = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                              kZoomClass, L"", WS_POPUP, 0, 0, 0, 0,
-                              root, nullptr, g_module, nullptr);
-    if (!v->zoom) return;
-    SetWindowLongPtrW(v->zoom, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(hwnd));
-    SetRectEmpty(&v->zoomRect);
-    SetCapture(hwnd);
-    UpdateZoom(hwnd, v);
-    SetTimer(hwnd, kZoomTimer, 15, nullptr);
-}
-
-static void EndZoom(HWND hwnd, Viewer* v)
-{
-    KillTimer(hwnd, kZoomTimer);
-    HWND zoom = v->zoom;
-    v->zoom = nullptr;
-    if (zoom && kConfineCursor) ClipCursor(nullptr);
-    if (GetCapture() == hwnd) ReleaseCapture();
-    if (zoom && IsWindow(zoom)) DestroyWindow(zoom);
-    InvalidateRect(hwnd, nullptr, FALSE);
-}
-
-// Runs while zoomed: follows the cursor and ends the zoom when the button is up.
-static void ZoomTick(HWND hwnd, Viewer* v)
-{
-    int button = GetSystemMetrics(SM_SWAPBUTTON) ? VK_RBUTTON : VK_LBUTTON;
-    if (!v->zoom || !(GetAsyncKeyState(button) & 0x8000)) {
-        EndZoom(hwnd, v);
+                              kZoomClass, L"", WS_POPUP,
+                              screen.left, screen.top, Width(screen), Height(screen),
+                              root, nullptr, g_module, hwnd);
+    if (!v->zoom) {
+        Log(L"Zoom window failed " + std::to_wstring(GetLastError()));
         return;
     }
-    if (GetCapture() != hwnd) SetCapture(hwnd);
-    UpdateZoom(hwnd, v);
+
+    v->zooming = true;
+    SetCapture(hwnd);
+    PrepareZoomCache(v->zoom, v);   // before showing, so no blank overlay appears
+    ShowWindow(v->zoom, SW_SHOWNOACTIVATE);
+    UpdateZoom(v, true);
 }
 
 // ================================================================ Pages
@@ -1421,16 +1425,16 @@ static void NotifySize(HWND hwnd, Viewer* v)
 static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 {
     // Drop everything that belonged to the previous image before switching.
-    if (v->zoom) ShowWindow(v->zoom, SW_HIDE);
-    SetRectEmpty(&v->zoomRect);
     SetRectEmpty(&v->view);
     v->panX = v->panY = 0;
 
     v->shown = picture;
     v->message.clear();
+    // Rebuilt right away: NotifySize can repaint the overlay through WM_SIZE.
+    if (v->zooming && v->zoom) PrepareZoomCache(v->zoom, v);
     LockView(hwnd, v);
     NotifySize(hwnd, v);   // before painting; a resize arrives as WM_SIZE
-    UpdateZoom(hwnd, v);
+    UpdateZoom(v, true);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
 }
@@ -1479,6 +1483,10 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
     if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0 || !v->session) return false;
 
     switch (key) {
+    case VK_ESCAPE:
+        if (!v->zooming) return false;   // let Opus close the viewer as usual
+        EndZoom(hwnd, v);
+        return true;
     case VK_LEFT: case VK_UP: case VK_PRIOR: case VK_BACK:
         StepPage(hwnd, v, -1);
         return true;
@@ -1488,7 +1496,7 @@ static bool HandleKey(HWND hwnd, Viewer* v, WPARAM key)
     case VK_HOME: case VK_END: {
         // Jumps stay inside the current archive.
         long long target = key == VK_HOME ? 0 : (long long)v->session->slots.size() - 1;
-        if (target == (long long)v->page) return v->zoom != nullptr;
+        if (target == (long long)v->page) return v->zooming;
         GoTo(hwnd, v, target);
         ShowCounter(hwnd, v);
         return true;
@@ -1536,12 +1544,10 @@ static LRESULT CALLBACK KeyHook(int code, WPARAM wp, LPARAM lp)
 static void Clear(HWND hwnd, Viewer* v)
 {
     KillTimer(hwnd, kCounterTimer);
-    EndZoom(hwnd, v);
+    EndZoom(hwnd, v);   // also frees the zoom cache
     v->session.reset();
     v->shown.reset();
     SetRectEmpty(&v->view);
-    SetRectEmpty(&v->zoomRect);
-    v->panX = v->panY = 0;
     v->page = 0;
     v->wheel = 0;
     v->counter = false;
@@ -1669,12 +1675,16 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         UpdateWindow(hwnd);
         return 0;
 
+    case WM_CAPTURECHANGED:
+        if (v->zooming) EndZoom(hwnd, v);
+        return 0;
+
     case WM_MOUSEMOVE: {
         POINT now;
         GetCursorPos(&now);
         if (now.x == v->last.x && now.y == v->last.y) return 0;
         v->last = now;
-        if (v->zoom) UpdateZoom(hwnd, v);
+        if (v->zooming) UpdateZoom(v);
         else ShowCounter(hwnd, v);
         return 0;
     }
@@ -1687,9 +1697,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         break;
 
     case WM_TIMER:
-        if (wp == kZoomTimer) {
-            ZoomTick(hwnd, v);
-        } else if (wp == kCounterTimer) {
+        if (wp == kCounterTimer) {
             KillTimer(hwnd, kCounterTimer);
             v->counter = false;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -1701,7 +1709,7 @@ static LRESULT CALLBACK ViewerProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_SIZE:
         if (v->session) v->session->SetBox(Box(hwnd));   // pre-scale later pages
         LockView(hwnd, v);
-        UpdateZoom(hwnd, v);
+        UpdateZoom(v);
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
 
@@ -1776,6 +1784,7 @@ PLUGIN_EXPORT HWND DVP_CreateViewer(HWND parent, LPRECT rc, DWORD flags)
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.lpszClassName = kClass;
     RegisterClassW(&wc);
+
     wc.lpfnWndProc = ZoomProc;
     wc.lpszClassName = kZoomClass;
     RegisterClassW(&wc);
