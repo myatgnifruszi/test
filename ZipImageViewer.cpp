@@ -580,6 +580,164 @@ struct Archive {
     }
 };
 
+// ================================================================ Dimension probe
+
+// Extracts a single entry into memory, without needing a Session.
+struct ProbeExtractor : ComObject<IExtractCallback_> {
+    UINT32 target;
+    MemoryStream* out;
+    INT32 result = -1;
+
+    explicit ProbeExtractor(UINT32 index) : target(index), out(new MemoryStream) {}
+    ~ProbeExtractor() override { out->Release(); }
+    bool Supports(REFIID iid) override
+    {
+        return iid == IID_ExtractCallback_ || iid == IID_Progress_;
+    }
+    STDMETHODIMP SetTotal(UINT64) override { return S_OK; }
+    STDMETHODIMP SetCompleted(const UINT64*) override { return S_OK; }
+    STDMETHODIMP GetStream(UINT32 index, ISeqOutStream** stream, INT32 mode) override
+    {
+        *stream = nullptr;
+        if (mode == 0 && index == target) {
+            out->AddRef();
+            *stream = out;
+        }
+        return S_OK;
+    }
+    STDMETHODIMP PrepareOperation(INT32) override { return S_OK; }
+    STDMETHODIMP SetOperationResult(INT32 value) override
+    {
+        result = value;
+        return S_OK;
+    }
+};
+
+static bool ProbeJpeg(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.tjInit || !c.tjHeader || !c.tjDestroy) return false;
+    void* tj = c.tjInit();
+    if (!tj) return false;
+    int width = 0, height = 0, sub = 0, space = 0;
+    bool ok = c.tjHeader(tj, data.data(), (unsigned long)data.size(),
+                         &width, &height, &sub, &space) == 0;
+    c.tjDestroy(tj);
+    w = width;
+    h = height;
+    return ok;
+}
+
+static bool ProbePng(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.pngBegin || !c.pngFree) return false;
+    PngImage png = {};
+    png.version = 1;
+    if (!c.pngBegin(&png, data.data(), data.size())) return false;
+    w = png.width;
+    h = png.height;
+    c.pngFree(&png);
+    return true;
+}
+
+static bool ProbeWebp(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.webpInfo) return false;
+    int width = 0, height = 0;
+    if (!c.webpInfo(data.data(), data.size(), &width, &height)) return false;
+    w = width;
+    h = height;
+    return true;
+}
+
+static bool ProbeJxl(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    const Codecs& c = GetCodecs();
+    if (!c.jxlCreate || !c.jxlDestroy || !c.jxlSubscribe || !c.jxlSetInput ||
+        !c.jxlCloseInput || !c.jxlProcess || !c.jxlGetInfo)
+        return false;
+    void* dec = c.jxlCreate(nullptr);
+    if (!dec) return false;
+
+    bool ok = false;
+    if (c.jxlSubscribe(dec, 0x40) == 0 &&
+        c.jxlSetInput(dec, data.data(), data.size()) == 0) {
+        c.jxlCloseInput(dec);
+        JxlInfo info = {};
+        if (c.jxlProcess(dec) == 0x40 && c.jxlGetInfo(dec, &info) == 0) {
+            w = info.xsize;
+            h = info.ysize;
+            ok = true;
+        }
+    }
+    c.jxlDestroy(dec);
+    return ok;
+}
+
+static bool ProbeWic(const std::vector<BYTE>& data, long long& w, long long& h)
+{
+    HRESULT init = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* stream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    UINT width = 0, height = 0;
+
+    bool ok =
+        SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                   IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->CreateStream(&stream)) &&
+        SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(data.data()),
+                                               (DWORD)data.size())) &&
+        SUCCEEDED(factory->CreateDecoderFromStream(stream, nullptr,
+                                                   WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) &&
+        SUCCEEDED(frame->GetSize(&width, &height));
+
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    if (stream) stream->Release();
+    if (factory) factory->Release();
+    if (SUCCEEDED(init)) CoUninitialize();
+    w = width;
+    h = height;
+    return ok;
+}
+
+// Reads the size of the first sorted image without decoding any pixels.
+static bool ProbeDimensions(Archive& archive, SIZE& size)
+{
+    if (!archive.handler || archive.pages.empty()) return false;
+
+    UINT32 index = archive.pages[0].index;
+    ProbeExtractor* callback = new ProbeExtractor(index);
+    HRESULT hr = archive.handler->Extract(&index, 1, 0, callback);
+    std::vector<BYTE> data;
+    if (hr == S_OK && callback->result == 0) data.swap(callback->out->data);
+    callback->Release();
+    if (data.size() < 12) return false;
+
+    const BYTE* d = data.data();
+    long long w = 0, h = 0;
+    bool ok = false;
+    if (d[0] == 0xFF && d[1] == 0xD8)
+        ok = ProbeJpeg(data, w, h);
+    else if (memcmp(d, "\x89PNG", 4) == 0)
+        ok = ProbePng(data, w, h);
+    else if (memcmp(d, "RIFF", 4) == 0 && memcmp(d + 8, "WEBP", 4) == 0)
+        ok = ProbeWebp(data, w, h);
+    else if ((d[0] == 0xFF && d[1] == 0x0A) || memcmp(d, "\0\0\0\x0CJXL ", 8) == 0)
+        ok = ProbeJxl(data, w, h);
+    if (!ok) ok = ProbeWic(data, w, h);
+
+    if (!ok || w <= 0 || h <= 0 || w > 65535 || h > 65535) return false;
+    size.cx = (LONG)w;
+    size.cy = (LONG)h;
+    return true;
+}
+
 // ================================================================ Background loading
 
 struct Slot {
@@ -1157,6 +1315,19 @@ static void ShowCounter(HWND hwnd, Viewer* v)
     InvalidateRect(hwnd, nullptr, FALSE);
 }
 
+// Tells Opus the image size changed, so it can resize the viewer window.
+static void NotifySize(HWND hwnd, Viewer* v)
+{
+    if (!v->shown) return;
+    DVPNMSIZECHANGE nm = {};
+    nm.hdr.hwndFrom = hwnd;
+    nm.hdr.idFrom = static_cast<UINT_PTR>(GetDlgCtrlID(hwnd));
+    nm.hdr.code = static_cast<UINT>(DVPN_SIZECHANGE);
+    nm.szSize.cx = v->shown->full.width;
+    nm.szSize.cy = v->shown->full.height;
+    SendMessageW(GetParent(hwnd), WM_NOTIFY, nm.hdr.idFrom, reinterpret_cast<LPARAM>(&nm));
+}
+
 static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
 {
     // Drop everything that belonged to the previous image before switching.
@@ -1168,6 +1339,7 @@ static void Display(HWND hwnd, Viewer* v, std::shared_ptr<Picture> picture)
     v->shown = picture;
     v->message.clear();
     LockView(hwnd, v);
+    NotifySize(hwnd, v);   // before painting; a resize arrives as WM_SIZE
     UpdateZoom(hwnd, v);
     InvalidateRect(hwnd, nullptr, FALSE);
     UpdateWindow(hwnd);
@@ -1504,13 +1676,18 @@ PLUGIN_EXPORT BOOL DVP_IdentifyFileW(HWND, LPWSTR name, LPVIEWERPLUGINFILEINFOW 
 {
     if (!name || !info) return FALSE;
     Archive archive;
-    if (!archive.Open(name)) return FALSE;
+    SIZE size = {};
+    try {
+        if (!archive.Open(name)) return FALSE;
+        if (!ProbeDimensions(archive, size)) size = {};
+    } catch (...) {
+        return FALSE;
+    }
     info->dwFlags |= DVPFIF_CanReturnViewer;
     info->wMajorType = DVPMajorType_Image;
     info->wMinorType = 0;
-    info->szImageSize.cx = 0;
-    info->szImageSize.cy = 0;
-    info->iNumBits = 0;
+    info->szImageSize = size;
+    info->iNumBits = size.cx ? 24 : 0;
     return TRUE;
 }
 
