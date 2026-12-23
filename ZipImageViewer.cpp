@@ -1140,6 +1140,29 @@ static void ShadeRect(HDC dc, const RECT& box)
     if (!done) FillRect(dc, &box, (HBRUSH)GetStockObject(BLACK_BRUSH));
 }
 
+// Bottom of the part of the window that is really visible, in client coordinates.
+// This asks the window's own DC: the paint buffer knows nothing about clipping.
+static LONG VisibleBottom(HWND hwnd, const RECT& client)
+{
+    LONG bottom = client.bottom;
+
+    HDC window = GetDC(hwnd);
+    if (window) {
+        RECT clip = {};
+        int region = GetClipBox(window, &clip);
+        if (region == SIMPLEREGION || region == COMPLEXREGION)
+            bottom = std::min(bottom, clip.bottom);
+        ReleaseDC(hwnd, window);
+    }
+
+    // The window may also hang below the edge of the monitor.
+    RECT screen = Monitor(hwnd).rcMonitor;
+    MapWindowPoints(nullptr, hwnd, reinterpret_cast<POINT*>(&screen), 2);
+    bottom = std::min(bottom, screen.bottom);
+
+    return bottom > client.top ? bottom : client.bottom;
+}
+
 static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
 {
     std::wstring text = v->message;
@@ -1159,12 +1182,12 @@ static void DrawCounter(HDC dc, const RECT& rc, Viewer* v)
     TEXTMETRICW tm = {};
     GetTextMetricsW(dc, &tm);
     int padX = std::max(1L, tm.tmAveCharWidth);
-    int padY = std::max(1L, tm.tmHeight / 8);
+    int padY = std::max<long>(2, tm.tmDescent);
 
     RECT measured = {};
     DrawTextW(dc, text.c_str(), -1, &measured, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
 
-    // Centered, flush with the bottom edge, and never larger than the window.
+    // Centered, flush with the visible bottom edge, and never larger than that area.
     int w = std::min(Width(measured) + padX * 2, Width(rc));
     int h = std::min(Height(measured) + padY * 2, Height(rc));
     RECT box;
@@ -1204,7 +1227,11 @@ static void Paint(HWND hwnd, Viewer* v)
             bool useFit = !fit.pixels.empty() && fit.width >= Width(v->view);
             Draw(dc, useFit ? fit : v->shown->full, v->view);
         }
-        if (!v->zoom || !IsWindowVisible(v->zoom)) DrawCounter(dc, rc, v);
+        if (!v->zoom || !IsWindowVisible(v->zoom)) {
+            RECT area = rc;
+            area.bottom = VisibleBottom(hwnd, rc);
+            DrawCounter(dc, area, v);
+        }
 
         BitBlt(screen, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
         SelectObject(dc, old);
